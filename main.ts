@@ -18,11 +18,14 @@ export type Decision =
   | { action: 'buy'; pct: number }
   | { action: 'sell'; pct: number };
 
+export type ExitKind = 'profit' | 'loss';
+
 interface PendingOrder {
   asset: Asset;
   side: 'buy' | 'sell';
   amount: bigint;
   ready: boolean;
+  exitKind?: ExitKind;
 }
 
 export const UNIVERSE: readonly Asset[] = ['ETH', 'SOL', 'RAY'];
@@ -39,7 +42,8 @@ export const MOMENTUM_1H_BARS = 4;
 export const MOMENTUM_1H_MIN_BPS = 100;
 export const MIN_BAR_RET_BPS = 1;
 export const MIN_BREADTH_ASSETS = 2;
-export const COOLDOWN_BARS = 48;
+export const COOLDOWN_AFTER_LOSS = 48;
+export const COOLDOWN_AFTER_PROFIT = 24;
 export const ENTRY_CUTOFF_STEP = 280;
 
 // Layered risk management constants
@@ -51,7 +55,7 @@ export const PERMANENT_BRAKE_DD_BPS = 1200;
 export const STOP_LOSS_BPS = 160;
 export const TRAIL_ARM_BPS = 180;
 export const TRAILING_STOP_BPS = 110;
-export const TAKE_PROFIT_BPS = 450;
+export const TAKE_PROFIT_BPS = 600;
 export const MAX_BUYS_PER_STEP = 1;
 export const MAX_SELLS_PER_STEP = 1;
 
@@ -137,6 +141,7 @@ export class BtcLedgerBot {
   entryPrice: Record<Asset, number> = makeAssetRecord(() => 0);
   peakPrice: Record<Asset, number> = makeAssetRecord(() => 0);
   lastTradeStep: Record<Asset, number> = makeAssetRecord(() => -999);
+  cooldownBars: Record<Asset, number> = makeAssetRecord(() => COOLDOWN_AFTER_LOSS);
 
   equity(): bigint {
     let total = this.btc;
@@ -187,6 +192,7 @@ export class BtcLedgerBot {
             this.entryPrice[asset] = openNum;
             this.peakPrice[asset] = openNum;
             this.lastTradeStep[asset] = this.stepIndex;
+            this.cooldownBars[asset] = COOLDOWN_AFTER_LOSS;
           }
         } else {
           const sellQty = order.amount > this.qty[asset] ? this.qty[asset] : order.amount;
@@ -197,6 +203,8 @@ export class BtcLedgerBot {
             this.qty[asset] -= sellQty;
             this.filledTrades += 1;
             this.lastTradeStep[asset] = this.stepIndex;
+            this.cooldownBars[asset] =
+              order.exitKind === 'profit' ? COOLDOWN_AFTER_PROFIT : COOLDOWN_AFTER_LOSS;
             if (this.qty[asset] <= 0n) {
               this.qty[asset] = 0n;
               this.entryPrice[asset] = 0;
@@ -235,7 +243,16 @@ export class BtcLedgerBot {
     return { action: 'buy', pct };
   }
 
-  private tryQueueSellAll(asset: Asset): Decision {
+  /**
+   * Classifies a queued exit order. Loss/brake checks take precedence over hitTrail
+   * so a sharp gap-down candle that breaches both trailing pullback and stop loss
+   * still enforces the full COOLDOWN_AFTER_LOSS window.
+   */
+  private classifyExit(hitSL: boolean, hitTP: boolean, hitTrail: boolean): ExitKind {
+    return !this.permanentBrake && !hitSL && (hitTP || hitTrail) ? 'profit' : 'loss';
+  }
+
+  private tryQueueSellAll(asset: Asset, exitKind: ExitKind): Decision {
     if (this.stepSells >= MAX_SELLS_PER_STEP) {
       return { action: 'hold' };
     }
@@ -243,7 +260,7 @@ export class BtcLedgerBot {
     if (left <= 0n) {
       return { action: 'hold' };
     }
-    this.pending.push({ asset, side: 'sell', amount: left, ready: false });
+    this.pending.push({ asset, side: 'sell', amount: left, ready: false, exitKind });
     this.stepSells += 1;
     return { action: 'sell', pct: 100 };
   }
@@ -306,12 +323,12 @@ export class BtcLedgerBot {
       const hitTrail = peakPnlBps >= TRAIL_ARM_BPS && fromPeakBps >= TRAILING_STOP_BPS;
 
       if (this.permanentBrake || hitSL || hitTP || hitTrail) {
-        return this.tryQueueSellAll(candle.asset);
+        return this.tryQueueSellAll(candle.asset, this.classifyExit(hitSL, hitTP, hitTrail));
       }
       return { action: 'hold' };
     }
 
-    // 2. Fallback probe near window end to guarantee >= 1 filled trade
+    // 2. Fallback probe near window end to guarantee >= 1 filled trade (checked before cooldown)
     if (this.filledTrades === 0 && this.pending.length === 0) {
       if (
         (elapsedSteps >= FALLBACK_STEP && candle.asset === 'ETH') ||
@@ -328,7 +345,8 @@ export class BtcLedgerBot {
     if (this.stepBuys >= MAX_BUYS_PER_STEP || elapsedSteps >= ENTRY_CUTOFF_STEP) {
       return { action: 'hold' };
     }
-    if (this.stepIndex - this.lastTradeStep[candle.asset] < COOLDOWN_BARS) {
+    // Cooldown only gates new entries after position closure; open positions evaluate exits above.
+    if (this.stepIndex - this.lastTradeStep[candle.asset] < this.cooldownBars[candle.asset]) {
       return { action: 'hold' };
     }
     if (arr.length < BREAKOUT_LOOKBACK_BARS + 1) {

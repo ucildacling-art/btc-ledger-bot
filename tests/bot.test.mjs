@@ -14,6 +14,9 @@ import {
   BREAKOUT_LOOKBACK_BARS,
   BASE_POSITION_PCT,
   HALF_POSITION_PCT,
+  COOLDOWN_AFTER_LOSS,
+  COOLDOWN_AFTER_PROFIT,
+  TAKE_PROFIT_BPS,
   FALLBACK_STEP,
   FALLBACK_BACKUP_STEP,
   FALLBACK_PCT,
@@ -320,4 +323,176 @@ test('subprocess stdio run is deterministic across two independent executions', 
   const outLines = out1.trim().split('\n');
   assert.equal(outLines.length, lines.length);
   assert.ok(outLines.some((l) => l.includes('"action":"buy"')));
+});
+
+test('differentiates cooldown after profit exit vs stop-loss exit', () => {
+  assert.equal(COOLDOWN_AFTER_PROFIT, 24);
+  assert.equal(COOLDOWN_AFTER_LOSS, 48);
+
+  const bot = new BtcLedgerBot();
+  const base = { ETH: 100_000_000_000n, SOL: 10_000_000_000n, RAY: 1_000_000_000n };
+  for (let s = 0; s < BREAKOUT_LOOKBACK_BARS; s++) {
+    feedStep(bot, s, base);
+  }
+
+  // Breadth setup at step 96, then ETH breakout buy at step 97
+  feedStep(bot, 96, { ETH: 100_000_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  const r97 = feedStep(bot, 97, { ETH: 101_500_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.deepEqual(r97.ETH, { action: 'buy', pct: BASE_POSITION_PCT });
+
+  // Fill ETH buy at step 98, then trigger TP (+620 bps) at step 99 and fill sell at step 100
+  const ethFill = 101_500_000_000n;
+  feedStep(bot, 98, { ETH: ethFill, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  const ethTp = (ethFill * 10620n) / 10000n;
+  const r99 = feedStep(bot, 99, { ETH: ethTp, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.deepEqual(r99.ETH, { action: 'sell', pct: 100 });
+  feedStep(bot, 100, { ETH: ethTp, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.equal(bot.qty.ETH, 0n);
+
+  // Also test SL cooldown on SOL: buy at step 101, fill at 102, hit SL (-200 bps) at 103, fill sell at 104
+  const r101 = feedStep(bot, 101, { ETH: ethTp, SOL: 10_200_000_000n, RAY: 1_005_000_000n });
+  assert.deepEqual(r101.SOL, { action: 'buy', pct: BASE_POSITION_PCT });
+  const solFill = 10_200_000_000n;
+  feedStep(bot, 102, { ETH: ethTp, SOL: solFill, RAY: 1_005_000_000n });
+  const solSl = (solFill * 9800n) / 10000n;
+  const r103 = feedStep(bot, 103, { ETH: ethTp, SOL: solSl, RAY: 1_005_000_000n });
+  assert.deepEqual(r103.SOL, { action: 'sell', pct: 100 });
+  feedStep(bot, 104, { ETH: ethTp, SOL: solSl, RAY: 1_005_000_000n });
+  assert.equal(bot.qty.SOL, 0n);
+
+  // Advance flat through step 111 (ETH profit sell was step 100 -> +12 bars at step 112 < 24)
+  for (let s = 105; s <= 111; s++) {
+    feedStep(bot, s, { ETH: ethTp, SOL: solSl, RAY: 1_005_000_000n });
+  }
+  const r112 = feedStep(bot, 112, {
+    ETH: (ethTp * 10200n) / 10000n,
+    SOL: solSl,
+    RAY: 1_020_000_000n,
+  });
+  assert.equal(r112.ETH.action, 'hold');
+
+  // At step 124 (24 bars after ETH profit sell fill at 100), ETH re-entry on fresh breakout is allowed
+  // Bump SOL at step 123 so breadth >= 2 is visible when ETH candle arrives first on step 124
+  const ethHigh = (ethTp * 10200n) / 10000n;
+  for (let s = 113; s <= 122; s++) {
+    feedStep(bot, s, { ETH: ethHigh, SOL: solSl, RAY: 1_020_000_000n });
+  }
+  feedStep(bot, 123, { ETH: ethHigh, SOL: (solSl * 10020n) / 10000n, RAY: 1_020_000_000n });
+  const r124 = feedStep(bot, 124, {
+    ETH: (ethHigh * 10200n) / 10000n,
+    SOL: (solSl * 10020n) / 10000n,
+    RAY: 1_020_000_000n,
+  });
+  assert.deepEqual(r124.ETH, { action: 'buy', pct: BASE_POSITION_PCT });
+
+  // Advance to step 128 (24 bars after SOL loss sell fill at 104): SOL must STILL be blocked (< 48)
+  const eth2 = (ethHigh * 10200n) / 10000n;
+  for (let s = 125; s <= 127; s++) {
+    feedStep(bot, s, { ETH: eth2, SOL: 10_200_000_000n, RAY: 1_020_000_000n });
+  }
+  const r128 = feedStep(bot, 128, {
+    ETH: eth2,
+    SOL: 10_500_000_000n,
+    RAY: 1_040_000_000n,
+  });
+  assert.equal(r128.SOL.action, 'hold');
+
+  // At step 152 (48 bars after SOL loss sell fill at 104), SOL re-entry is allowed
+  for (let s = 129; s <= 151; s++) {
+    feedStep(bot, s, { ETH: eth2, SOL: 10_500_000_000n, RAY: 1_040_000_000n });
+  }
+  const r152 = feedStep(bot, 152, {
+    ETH: (eth2 * 10050n) / 10000n,
+    SOL: 10_800_000_000n,
+    RAY: 1_040_000_000n,
+  });
+  assert.deepEqual(r152.SOL, { action: 'buy', pct: BASE_POSITION_PCT });
+});
+
+test('raised TAKE_PROFIT_BPS lets a +500 bps winner continue holding until +600 bps', () => {
+  assert.equal(TAKE_PROFIT_BPS, 600);
+  const bot = new BtcLedgerBot();
+  const base = { ETH: 100_000_000_000n, SOL: 10_000_000_000n, RAY: 1_000_000_000n };
+  for (let s = 0; s < BREAKOUT_LOOKBACK_BARS; s++) {
+    feedStep(bot, s, base);
+  }
+  feedStep(bot, 96, { ETH: 100_000_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  const r97 = feedStep(bot, 97, { ETH: 101_500_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.deepEqual(r97.ETH, { action: 'buy', pct: BASE_POSITION_PCT });
+
+  const fillOpen = 101_500_000_000n;
+  feedStep(bot, 98, { ETH: fillOpen, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+
+  // +500 bps would have exited under old 450 bps TP, but now must hold
+  const plus500 = (fillOpen * 10500n) / 10000n;
+  const r99 = feedStep(bot, 99, { ETH: plus500, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.equal(r99.ETH.action, 'hold');
+
+  // +610 bps clears TAKE_PROFIT_BPS = 600 -> triggers sell pct: 100
+  const plus610 = (fillOpen * 10610n) / 10000n;
+  const r100 = feedStep(bot, 100, { ETH: plus610, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.deepEqual(r100.ETH, { action: 'sell', pct: 100 });
+});
+
+test('trailing stop exits on pullback from +500 bps peak and applies profit cooldown', () => {
+  const bot = new BtcLedgerBot();
+  const base = { ETH: 100_000_000_000n, SOL: 10_000_000_000n, RAY: 1_000_000_000n };
+  for (let s = 0; s < BREAKOUT_LOOKBACK_BARS; s++) {
+    feedStep(bot, s, base);
+  }
+  feedStep(bot, 96, { ETH: 100_000_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  const r97 = feedStep(bot, 97, { ETH: 101_500_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.deepEqual(r97.ETH, { action: 'buy', pct: BASE_POSITION_PCT });
+
+  const fillOpen = 101_500_000_000n;
+  feedStep(bot, 98, { ETH: fillOpen, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+
+  const peak500 = (fillOpen * 10500n) / 10000n;
+  assert.equal(feedStep(bot, 99, { ETH: peak500, SOL: 10_010_000_000n, RAY: 1_000_000_000n }).ETH.action, 'hold');
+
+  // Pull back -120 bps from +500 bps peak -> trailing stop triggers sell pct: 100
+  const pullback = (peak500 * 9880n) / 10000n;
+  const r100 = feedStep(bot, 100, { ETH: pullback, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.deepEqual(r100.ETH, { action: 'sell', pct: 100 });
+
+  // Fill sell at step 101 -> cooldownBars.ETH becomes COOLDOWN_AFTER_PROFIT (24)
+  feedStep(bot, 101, { ETH: pullback, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.equal(bot.qty.ETH, 0n);
+  assert.equal(bot.cooldownBars.ETH, COOLDOWN_AFTER_PROFIT);
+});
+
+test('gap-down hitting both trailing pullback and stop loss enforces COOLDOWN_AFTER_LOSS', () => {
+  const bot = new BtcLedgerBot();
+  const base = { ETH: 100_000_000_000n, SOL: 10_000_000_000n, RAY: 1_000_000_000n };
+  for (let s = 0; s < BREAKOUT_LOOKBACK_BARS; s++) {
+    feedStep(bot, s, base);
+  }
+  feedStep(bot, 96, { ETH: 100_000_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  feedStep(bot, 97, { ETH: 101_500_000_000n, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  const fillOpen = 101_500_000_000n;
+  feedStep(bot, 98, { ETH: fillOpen, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+
+  // Arm trailing at +200 bps
+  const armed = (fillOpen * 10200n) / 10000n;
+  feedStep(bot, 99, { ETH: armed, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+
+  // Sudden gap-down to -200 bps breaches both trailing and SL -> must classify as loss
+  const gapDown = (fillOpen * 9800n) / 10000n;
+  const r100 = feedStep(bot, 100, { ETH: gapDown, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.deepEqual(r100.ETH, { action: 'sell', pct: 100 });
+  feedStep(bot, 101, { ETH: gapDown, SOL: 10_010_000_000n, RAY: 1_000_000_000n });
+  assert.equal(bot.cooldownBars.ETH, COOLDOWN_AFTER_LOSS);
+});
+
+test('fallback probe at step 285 stays independent of cooldown entry gate', () => {
+  const bot = new BtcLedgerBot();
+  const flat = { ETH: 100_000_000_000n, SOL: 10_000_000_000n, RAY: 1_000_000_000n };
+  for (let s = 0; s < FALLBACK_STEP; s++) {
+    feedStep(bot, s, flat);
+  }
+  // Even if lastTradeStep was recent, fallback probe still fires when filledTrades === 0
+  bot.lastTradeStep.ETH = FALLBACK_STEP - 1;
+  bot.cooldownBars.ETH = COOLDOWN_AFTER_LOSS;
+  const r285 = feedStep(bot, FALLBACK_STEP, flat);
+  assert.deepEqual(r285.ETH, { action: 'buy', pct: FALLBACK_PCT });
 });
